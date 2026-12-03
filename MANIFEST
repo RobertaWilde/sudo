@@ -482,6 +482,11 @@ pathnames.h.in
 plugins/audit_json/Makefile.in
 plugins/audit_json/audit_json.c
 plugins/audit_json/audit_json.exp
+plugins/audit_json/README
+plugins/audit_json/regress/audit_json_concurrent.c
+plugins/audit_json/regress/audit_json_harness.c
+plugins/audit_json/regress/run_tests.sh
+plugins/audit_json/regress/sudo_audit_verify.py
 plugins/group_file/Makefile.in
 plugins/group_file/getgrent.c
 plugins/group_file/group_file.c

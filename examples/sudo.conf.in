@@ -14,6 +14,13 @@
 #Plugin sudoers_policy @sudoers_plugin@
 #Plugin sudoers_io @sudoers_plugin@
 #Plugin sudoers_audit @sudoers_plugin@
+#
+# Optional JSON audit plugin with tamper-evident SHA-256 hash chaining.
+# It coexists with the sudoers audit plugin above and writes one structured
+# record per privilege event.  The log path defaults to
+# @log_dir@/sudo_audit.json and may be overridden with the logfile option.
+# Non-privileged sudo invocations that emit no event create no log entries.
+#Plugin audit_json audit_json.so logfile=@log_dir@/sudo_audit.json
 
 #
 # Sudo askpass:

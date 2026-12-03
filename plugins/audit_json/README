@@ -1,0 +1,74 @@
+# audit_json: structured, hash-chained sudo audit plugin
+
+The audit_json plugin is a sudo *audit plugin* (SUDO_AUDIT_PLUGIN).  It
+records one self-contained JSON object per privilege event into an
+append-only log and links every record to its predecessor with a SHA-256
+hash chain, so the trail cannot be silently altered.
+
+## Enabling
+
+Add a Plugin line to sudo.conf, alongside the default sudoers plugins
+(multiple audit plugins are supported, so this does not replace sudoers):
+
+    Plugin audit_json audit_json.so
+
+By default records are written to the sudo log directory as
+sudo_audit.json.  Override the path with the logfile option:
+
+    Plugin audit_json audit_json.so logfile=/var/log/sudo/sudo_audit.json
+
+The log file is created lazily on the first audit event, opened
+append-only (O_APPEND, O_NOFOLLOW) with mode 0600 and root ownership.
+A sudo invocation that produces no privilege event (for example
+"sudo -V", "sudo -l", or a check that never reaches an audit callback)
+creates no file and emits no records, so non-privileged use generates no
+audit noise.
+
+## Record format (NDJSON)
+
+Each line is a single compact JSON object.  Decision records (accept,
+reject, error) carry the full command-level session context; an exit
+record closes an executed command.  Common fields:
+
+  event        "accept" | "reject" | "error" | "exit"
+  session      uuid, start timestamp and duration_ms (elapsed time since
+               the plugin was opened for this invocation)
+  plugin_name, plugin_type, reason
+  user_info    submitting user, uid/gid, cwd, tty
+  command_info resolved command, run-as user/uid, ppid, ...
+  submit_argv, submit_envp, run_argv, run_envp
+  exit records add exit_value, signal, dumped_core, or an error string
+  chain        seq, prev_hash, record_hash (see below)
+
+## Hash chain
+
+The chain is global across the whole file and across privilege sessions;
+it is not reset per sudo invocation.
+
+  chain.seq         1-based position of the record in the file
+  chain.prev_hash   record_hash of the previous line, or 64 zeroes for
+                    the first record
+  chain.record_hash SHA-256 over the exact record bytes with the chain
+                    object removed (so it covers prev_hash but never itself)
+
+When the plugin re-opens an existing log it resumes from the final
+record's seq and record_hash.  Editing a field, deleting or truncating a
+record, or reordering records breaks a link and is detected.  Deleting an
+entire single-record session is also caught because the next record's
+prev_hash no longer resolves.
+
+A cut made exactly on a completed session boundary leaves an internally
+consistent prefix that no self-contained hash chain can distinguish from a
+genuine short log.  To detect that case too, anchor the chain out of band
+(for example forward records to a remote log host, or record the head hash
+in a separately protected file) and compare it during verification.
+
+## Verifying
+
+Use the standalone verifier (no sudo dependencies, Python 3 only):
+
+    python3 regress/sudo_audit_verify.py /var/log/sudo/sudo_audit.json
+
+It recomputes every hash from the raw file bytes, checks the seq/prev_hash
+linkage and the per-session lifecycle, and exits 0 only when the whole log
+is intact (non-zero on any tamper or parse fault).

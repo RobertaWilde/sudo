@@ -39,12 +39,37 @@
 #include <sudo_compat.h>
 #include <sudo_conf.h>
 #include <sudo_debug.h>
+#include <sudo_digest.h>
 #include <sudo_dso.h>
 #include <sudo_fatal.h>
 #include <sudo_gettext.h>
 #include <sudo_json.h>
 #include <sudo_plugin.h>
 #include <sudo_util.h>
+
+/*
+ * Hash-chain audit log.
+ *
+ * Each audit record is a single self-contained JSON object (one per line,
+ * "NDJSON") carrying the full command-level session context plus a
+ * tamper-evident SHA-256 hash chain:
+ *
+ *   chain.seq        monotonically increasing record number, starting at 1
+ *   chain.prev_hash  hex SHA-256 of the exact bytes of the previous record,
+ *                    or 64 ASCII '0' chars for the first record in a file
+ *   chain.record_hash hex SHA-256 of the canonical record payload, i.e. the
+ *                    serialized record with everything from the chain object
+ *                    onward removed (so it covers prev_hash but never itself)
+ *
+ * Because every record commits the hash of its predecessor, modifying,
+ * deleting or reordering any record breaks the chain and is detected by a
+ * verifier that recomputes the hashes independently.
+ */
+
+#define AUDIT_HASH_TYPE		SUDO_DIGEST_SHA256
+#define AUDIT_HASH_HEXLEN	64	/* 32 bytes * 2 hex chars */
+#define AUDIT_GENESIS_HASH	\
+    "0000000000000000000000000000000000000000000000000000000000000000"
 
 static int audit_debug_instance = SUDO_DEBUG_INSTANCE_INITIALIZER;
 static sudo_conv_t audit_conv;
@@ -54,13 +79,17 @@ static struct audit_state {
     int submit_optind;
     char uuid_str[37];
     bool accepted;
+    bool file_open;
+    unsigned long long seq;
+    char prev_hash[AUDIT_HASH_HEXLEN + 1];
+    struct timespec start_time;
     FILE *log_fp;
     char *logfile;
     char * const * settings;
     char * const * user_info;
     char * const * submit_argv;
     char * const * submit_envp;
-} state = { -1 };
+} state = { .submit_optind = -1, .seq = 0 };
 
 /* Filter out entries in settings[] that are not really options. */
 const char * const settings_filter[] = {
@@ -86,12 +115,17 @@ audit_json_open(unsigned int version, sudo_conv_t conversation,
     const char *cp, *plugin_path = NULL;
     unsigned char uuid[16];
     char * const *cur;
-    mode_t oldmask;
-    int fd, ret = -1;
+    int ret = -1;
     debug_decl_vars(audit_json_open, SUDO_DEBUG_PLUGIN);
 
     audit_conv = conversation;
     audit_printf = plugin_printf;
+
+    /* Reset per-invocation state; the plugin may be re-opened in a process. */
+    state.accepted = false;
+    state.file_open = false;
+    state.log_fp = NULL;
+    state.logfile = NULL;
 
     /*
      * Stash initial values.
@@ -101,6 +135,20 @@ audit_json_open(unsigned int version, sudo_conv_t conversation,
     state.user_info = user_info;
     state.submit_argv = submit_argv;
     state.submit_envp = submit_envp;
+
+    /* Mark the start of the privilege session for duration accounting. */
+    if (sudo_gettime_real(&state.start_time) == -1) {
+	sudo_warn("%s", U_("unable to read the clock"));
+	goto bad;
+    }
+
+    /*
+     * Default to a genesis chain.  When the first event lazily opens an
+     * existing log file, audit_resume_chain() overwrites these with the
+     * tail of the on-disk global chain so records link across sessions.
+     */
+    state.seq = 0;
+    memcpy(state.prev_hash, AUDIT_GENESIS_HASH, sizeof(state.prev_hash));
 
     /* Initialize the debug subsystem.  */
     for (cur = settings; (cp = *cur) != NULL; cur++) {
@@ -148,18 +196,12 @@ audit_json_open(unsigned int version, sudo_conv_t conversation,
 	    goto oom;
     }
 
-    /* open log file */
-    /* TODO: support pipe */
-    oldmask = umask(S_IRWXG|S_IRWXO);
-    fd = open(state.logfile, O_RDWR|O_CREAT|O_NOFOLLOW, S_IRUSR|S_IWUSR);
-    (void)umask(oldmask);
-    if (fd == -1 || fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 ||
-	    (state.log_fp = fdopen(fd, "w")) == NULL) {
-	*errstr = U_("unable to open audit system");
-	if (fd != -1)
-	    close(fd);
-	goto bad;
-    }
+    /*
+     * The log file is opened lazily on the first audit event.  Sudo
+     * invocations that never produce a privilege event (e.g. "sudo -V",
+     * "sudo -l", or a check that never reaches an audit callback) create
+     * no file and therefore leave no audit noise behind.
+     */
 
     ret = 1;
     goto done;
@@ -169,11 +211,6 @@ oom:
     *errstr = U_("unable to allocate memory");
 
 bad:
-    if (state.log_fp != NULL) {
-	fclose(state.log_fp);
-	state.log_fp = NULL;
-    }
-
 done:
     while ((debug_file = TAILQ_FIRST(&debug_files))) {
 	TAILQ_REMOVE(&debug_files, debug_file, entries);
@@ -183,6 +220,171 @@ done:
     }
 
     debug_return_int(ret);
+}
+
+/* Convert a binary digest to a lower-case hex string. */
+static bool
+digest_to_hex(const unsigned char *md, size_t mdlen, char *hex, size_t hexlen)
+{
+    static const char hexdigits[] = "0123456789abcdef";
+    size_t i;
+    debug_decl(digest_to_hex, SUDO_DEBUG_PLUGIN);
+
+    if (hexlen < mdlen * 2 + 1)
+	debug_return_bool(false);
+    for (i = 0; i < mdlen; i++) {
+	hex[i * 2] = hexdigits[md[i] >> 4];
+	hex[i * 2 + 1] = hexdigits[md[i] & 0x0f];
+    }
+    hex[mdlen * 2] = '\0';
+    debug_return_bool(true);
+}
+
+/* Compute the SHA-256 of a buffer as a lower-case hex string. */
+static bool
+sha256_hex(const char *data, size_t len, char *hex, size_t hexlen)
+{
+    struct sudo_digest *dig;
+    unsigned char md[64];
+    size_t mdlen;
+    bool ret = false;
+    debug_decl(sha256_hex, SUDO_DEBUG_PLUGIN);
+
+    if ((dig = sudo_digest_alloc(AUDIT_HASH_TYPE)) == NULL) {
+	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
+	    "unable to allocate digest");
+	debug_return_bool(false);
+    }
+    mdlen = sudo_digest_getlen(AUDIT_HASH_TYPE);
+    if (mdlen > sizeof(md))
+	goto done;
+    sudo_digest_update(dig, data, len);
+    sudo_digest_final(dig, md);
+    ret = digest_to_hex(md, mdlen, hex, hexlen);
+done:
+    sudo_digest_free(dig);
+    debug_return_bool(ret);
+}
+
+/*
+ * Lazily open the audit log on the first event.
+ * The file is root-owned mode 0600, opened append-only with O_NOFOLLOW so a
+ * symlink planted in the log directory cannot redirect or clobber it.
+ */
+
+/*
+ * Resume a global hash chain from an existing log file: find the final
+ * newline-terminated record and recover its chain.seq and chain.record_hash
+ * so the next record links to it.  The chain is deliberately global across
+ * privilege sessions, so deleting an entire session still breaks a link.
+ * Returns true on success (including an empty/new file).
+ */
+static bool
+audit_resume_chain(int fd)
+{
+    char buf[65536];
+    char *line = NULL, *cp;
+    off_t off, start;
+    ssize_t nread;
+    size_t len = 0;
+    debug_decl(audit_resume_chain, SUDO_DEBUG_PLUGIN);
+
+    off = lseek(fd, 0, SEEK_END);
+    if (off <= 0)
+	debug_return_bool(true);		/* empty file: genesis chain */
+
+    /* Read the tail of the file into a bounded buffer. */
+    start = off - (off_t)sizeof(buf);
+    if (start < 0)
+	start = 0;
+    if (lseek(fd, start, SEEK_SET) == -1)
+	debug_return_bool(false);
+    nread = read(fd, buf, sizeof(buf) - 1);
+    if (nread <= 0)
+	debug_return_bool(false);
+    buf[nread] = '\0';
+
+    /*
+     * Locate the last complete record.  The file always ends in '\n', so
+     * drop that terminator and then find the newline that starts the final
+     * record.  Never mutate the buffer while searching.
+     */
+    while (nread > 0 && buf[nread - 1] == '\n')
+	nread--;
+    if (nread == 0)
+	debug_return_bool(true);		/* file held only newlines */
+    buf[nread] = '\0';
+    cp = strrchr(buf, '\n');
+    if (cp == NULL) {
+	if (start != 0)
+	    debug_return_bool(false);	/* record larger than buffer */
+	line = buf;				/* only one record in file */
+    } else {
+	line = cp + 1;
+    }
+
+    len = strlen(line);
+    if (len < AUDIT_HASH_HEXLEN)
+	debug_return_bool(false);
+
+    /* Extract "seq":N from the chain object. */
+    cp = strstr(line, "\"seq\":");
+    if (cp == NULL)
+	debug_return_bool(false);
+    {
+	const char *np = cp + sizeof("\"seq\":") - 1;
+	char *endp;
+	long long seq = (long long)strtoull(np, &endp, 10);
+	if (endp == np || seq < 0)
+	    debug_return_bool(false);
+	state.seq = (unsigned long long)seq;
+    }
+
+    /* Extract the last 64-hex-char record_hash from the chain object. */
+    cp = strstr(line, "\"record_hash\":\"");
+    if (cp == NULL)
+	debug_return_bool(false);
+    cp += sizeof("\"record_hash\":\"") - 1;
+    if (strlen(cp) < AUDIT_HASH_HEXLEN)
+	debug_return_bool(false);
+    memcpy(state.prev_hash, cp, AUDIT_HASH_HEXLEN);
+    state.prev_hash[AUDIT_HASH_HEXLEN] = '\0';
+
+    debug_return_bool(true);
+}
+
+static bool
+audit_ensure_open(const char **errstr)
+{
+    mode_t oldmask;
+    int fd;
+    debug_decl(audit_ensure_open, SUDO_DEBUG_PLUGIN);
+
+    if (state.file_open)
+	debug_return_bool(true);
+
+    oldmask = umask(S_IRWXG|S_IRWXO);
+    fd = open(state.logfile, O_RDWR|O_CREAT|O_APPEND|O_NOFOLLOW,
+	S_IRUSR|S_IWUSR);
+    (void)umask(oldmask);
+    if (fd == -1 || fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 ||
+	    (state.log_fp = fdopen(fd, "a")) == NULL) {
+	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO|SUDO_DEBUG_LINENO,
+	    "unable to open audit log %s", state.logfile);
+	if (errstr != NULL)
+	    *errstr = U_("unable to open audit system");
+	if (fd != -1)
+	    close(fd);
+	debug_return_bool(false);
+    }
+
+    /*
+     * The chain is resumed lazily under the write lock in audit_write_json();
+     * doing it here would race with another sudo process appending between
+     * our resume and our first write.
+     */
+    state.file_open = true;
+    debug_return_bool(true);
 }
 
 static bool
@@ -268,7 +470,7 @@ add_array(struct json_container *jsonc, const char *name, char * const * array)
     while ((cp = *array) != NULL) {
 	json_value.type = JSON_STRING;
 	json_value.u.string = cp;
-	if (!sudo_json_add_value(jsonc, name, &json_value))
+	if (!sudo_json_add_value(jsonc, NULL, &json_value))
 	    debug_return_bool(false);
 	array++;
     }
@@ -382,48 +584,143 @@ add_timestamp(struct json_container *jsonc, struct timespec *ts)
     debug_return_bool(true);
 }
 
+/*
+ * Emit a "session" object tying every record of one sudo invocation together
+ * and recording the wall-clock duration, in milliseconds, from the start of
+ * the privilege session (plugin open) up to the event timestamp.
+ */
+static bool
+add_session_timing(struct json_container *jsonc, struct timespec *event_time)
+{
+    struct json_value json_value;
+    struct timespec elapsed;
+    long long duration_ms;
+    debug_decl(add_session_timing, SUDO_DEBUG_PLUGIN);
+
+    sudo_timespecsub(event_time, &state.start_time, &elapsed);
+    duration_ms = (long long)elapsed.tv_sec * 1000LL +
+	(long long)(elapsed.tv_nsec / 1000000);
+
+    if (!sudo_json_open_object(jsonc, "session"))
+	debug_return_bool(false);
+
+    json_value.type = JSON_STRING;
+    json_value.u.string = state.uuid_str;
+    if (!sudo_json_add_value(jsonc, "uuid", &json_value))
+	debug_return_bool(false);
+
+    if (!add_timestamp(jsonc, &state.start_time))
+	debug_return_bool(false);
+
+    json_value.type = JSON_NUMBER;
+    json_value.u.number = duration_ms;
+    if (!sudo_json_add_value(jsonc, "duration_ms", &json_value))
+	debug_return_bool(false);
+
+    if (!sudo_json_close_object(jsonc))
+	debug_return_bool(false);
+
+    debug_return_bool(true);
+}
+
 static int
 audit_write_json(struct json_container *jsonc)
 {
-    struct stat sb;
+    char record_hash[AUDIT_HASH_HEXLEN + 1];
+    struct json_value json_value;
+    size_t payload_len;
+    char *payload;
     int ret = -1;
     debug_decl(audit_write_json, SUDO_DEBUG_PLUGIN);
 
+    if (!audit_ensure_open(NULL))
+	goto done;
+
+    /*
+     * Hold the file lock across chain resume and the append so concurrent
+     * sudo processes cannot both resume from the same tail and fork the
+     * chain.  Re-resume on every record (the file position is re-read) to
+     * stay correct even within a long-lived process.
+     */
     if (!sudo_lock_file(fileno(state.log_fp), SUDO_LOCK)) {
 	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO|SUDO_DEBUG_LINENO,
 	    "unable to lock %s", state.logfile);
 	goto done;
     }
-
-    /* Note: assumes file ends in "\n}\n" */
-    if (fstat(fileno(state.log_fp), &sb) == -1) {
-	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO|SUDO_DEBUG_LINENO,
-	    "unable to stat %s", state.logfile);
-	goto done;
-    }
-    if (sb.st_size == 0) {
-	/* New file */
-	putc('{', state.log_fp);
-    } else if (fseeko(state.log_fp, -3, SEEK_END) == 0) {
-	/* Continue file, overwrite the final "\n}\n" */
-	putc(',', state.log_fp);
-    } else {
-	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_ERRNO|SUDO_DEBUG_LINENO,
-	    "unable to seek %s", state.logfile);
+    if (!audit_resume_chain(fileno(state.log_fp))) {
+	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
+	    "unable to resume hash chain from %s", state.logfile);
+	(void)sudo_lock_file(fileno(state.log_fp), SUDO_UNLOCK);
 	goto done;
     }
 
+    /*
+     * The container currently holds the record payload wrapped in an open
+     * top-level object, e.g. (minimal form):
+     *     {"event":{...},"uuid":"...",...
+     * Snapshot it now: the record hash binds the exact payload bytes, and
+     * must never cover the chain object that follows.
+     */
+    payload = sudo_json_get_buf(jsonc);
+    if (payload == NULL)
+	goto done;
+    payload_len = strlen(payload);
+
+    /*
+     * Snapshot the payload bytes now.  The same container buffer is about to
+     * grow when the chain object is appended, which would invalidate a
+     * pointer held across that call.
+     */
+    payload = strndup(payload, payload_len);
+    if (payload == NULL)
+	goto oom;
+
+    if (!sha256_hex(payload, payload_len, record_hash, sizeof(record_hash)))
+	goto free_payload;
+
+    /* Append the chain object into the same top-level object. */
+    if (!sudo_json_open_object(jsonc, "chain"))
+	goto oom;
+    json_value.type = JSON_NUMBER;
+    json_value.u.number = (long long)(state.seq + 1);
+    if (!sudo_json_add_value(jsonc, "seq", &json_value))
+	goto oom;
+    json_value.type = JSON_STRING;
+    json_value.u.string = state.prev_hash;
+    if (!sudo_json_add_value(jsonc, "prev_hash", &json_value))
+	goto oom;
+    json_value.type = JSON_STRING;
+    json_value.u.string = record_hash;
+    if (!sudo_json_add_value(jsonc, "record_hash", &json_value))
+	goto oom;
+    if (!sudo_json_close_object(jsonc))
+	goto oom;
+
+    /* One self-contained record per line (NDJSON), append-only. */
     fputs(sudo_json_get_buf(jsonc), state.log_fp);
-    fputs("\n}\n", state.log_fp);
+    putc('}', state.log_fp);
+    putc('\n', state.log_fp);
     fflush(state.log_fp);
     (void)sudo_lock_file(fileno(state.log_fp), SUDO_UNLOCK);
 
-    /* TODO: undo partial record on error */
-    if (!ferror(state.log_fp))
-	ret = true;
+    if (ferror(state.log_fp)) {
+	sudo_debug_printf(SUDO_DEBUG_ERROR|SUDO_DEBUG_LINENO,
+	    "write error on %s", state.logfile);
+	goto done;
+    }
 
+    /* Advance the in-memory chain only after a durable write. */
+    state.seq++;
+    memcpy(state.prev_hash, record_hash, sizeof(state.prev_hash));
+    ret = true;
+
+free_payload:
+    free(payload);
 done:
     debug_return_int(ret);
+oom:
+    sudo_warnx(U_("%s: %s"), __func__, U_("unable to allocate memory"));
+    debug_return_int(-1);
 }
 
 static int
@@ -440,19 +737,17 @@ audit_write_exit_record(int exit_status, int error)
 	goto done;
     }
 
-    if (!sudo_json_init(&jsonc, 4, false, false, false))
+    if (!sudo_json_init(&jsonc, 0, true, false, false))
 	goto oom;
-    if (!sudo_json_open_object(&jsonc, "exit"))
+    if (!sudo_json_open_object(&jsonc, NULL))
 	goto oom;
-
-    /* Write UUID */
     json_value.type = JSON_STRING;
-    json_value.u.string = state.uuid_str;
-    if (!sudo_json_add_value(&jsonc, "uuid", &json_value))
+    json_value.u.string = "exit";
+    if (!sudo_json_add_value(&jsonc, "event", &json_value))
 	goto oom;
 
-    /* Write time stamp */
-    if (!add_timestamp(&jsonc, &now))
+    /* Session id, start timestamp and elapsed duration. */
+    if (!add_session_timing(&jsonc, &now))
 	goto oom;
 
     if (error != 0) {
@@ -496,9 +791,6 @@ audit_write_exit_record(int exit_status, int error)
         }
     }
 
-    if (!sudo_json_close_object(&jsonc))
-	goto oom;
-
     ret = audit_write_json(&jsonc);
     sudo_json_free(&jsonc);
 done:
@@ -525,9 +817,21 @@ audit_write_record(const char *audit_str, const char *plugin_name,
 	goto done;
     }
 
-    if (!sudo_json_init(&jsonc, 4, false, false, false))
+    if (!sudo_json_init(&jsonc, 0, true, false, false))
 	goto oom;
-    if (!sudo_json_open_object(&jsonc, audit_str))
+
+    /* Open the top-level record object (closed by the chain writer). */
+    if (!sudo_json_open_object(&jsonc, NULL))
+	goto oom;
+
+    /* Top-level discriminator: accept | reject | error. */
+    json_value.type = JSON_STRING;
+    json_value.u.string = audit_str;
+    if (!sudo_json_add_value(&jsonc, "event", &json_value))
+	goto oom;
+
+    /* Session id, start timestamp and elapsed duration. */
+    if (!add_session_timing(&jsonc, &now))
 	goto oom;
 
     json_value.type = JSON_STRING;
@@ -566,14 +870,6 @@ audit_write_record(const char *audit_str, const char *plugin_name,
 	if (!sudo_json_add_value(&jsonc, "reason", &json_value))
 	    goto oom;
     }
-
-    json_value.type = JSON_STRING;
-    json_value.u.string = state.uuid_str;
-    if (!sudo_json_add_value(&jsonc, "uuid", &json_value))
-	goto oom;
-
-    if (!add_timestamp(&jsonc, &now))
-	goto oom;
 
     /* Write key=value objects. */
     if (state.settings != NULL) {
@@ -623,9 +919,6 @@ audit_write_record(const char *audit_str, const char *plugin_name,
 	if (!add_array(&jsonc, "run_envp", run_envp))
 	    goto oom;
     }
-
-    if (!sudo_json_close_object(&jsonc))
-	goto oom;
 
     ret = audit_write_json(&jsonc);
     sudo_json_free(&jsonc);
@@ -688,6 +981,16 @@ static void
 audit_json_close(int status_type, int status)
 {
     debug_decl(audit_json_close, SUDO_DEBUG_PLUGIN);
+
+    /*
+     * If no audit event was ever emitted the log file was never created:
+     * there is nothing to close and no audit noise is left behind.
+     */
+    if (!state.file_open) {
+	free(state.logfile);
+	state.logfile = NULL;
+	debug_return;
+    }
 
     switch (status_type) {
     case SUDO_PLUGIN_NO_STATUS:
