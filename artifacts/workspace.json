@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid66783",
+  "B": "/home/dev/feedback/uid66783",
+  "sha": "d8b1af2fc01d29de995c6d3a7ca1120b8c9bdf31",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "sudo-project",
+    "repo": "sudo",
+    "sha": "d8b1af2fc01d29de995c6d3a7ca1120b8c9bdf31"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "sudo",
+    "cloneUrl": "https://github.com/RobertaWilde/sudo.git"
+  },
+  "at": "2026-12-04T15:59:07.907Z"
+}
