@@ -40,6 +40,7 @@
 #endif
 
 #include <sudo.h>
+#include <sudo_capguard.h>
 #include <sudo_exec.h>
 #include <sudo_plugin.h>
 #include <sudo_plugin_int.h>
@@ -185,6 +186,20 @@ exec_setup(struct command_details *details, int intercept_fd, int errfd)
      * return EAGAIN if RLIMIT_NPROC would be exceeded by the uid switch.
      */
     unlimit_nproc();
+
+    /*
+     * Capability guard: if this process has committed an irreversible
+     * capability downgrade, refuse a uid transition that would regain
+     * privilege (e.g. setuid(0) through a retained saved uid).  When
+     * capguard has no record for this process the gate is a no-op and
+     * the historical privilege-switch behavior is unchanged.
+     */
+    if (sudo_capguard_authorize_uid_switch((uid_t)details->cred.euid) !=
+	SUDO_CAPGUARD_OK) {
+	sudo_warnx(U_("capability guard: refusing privilege transition to runas uid %u"),
+	    (unsigned int)details->cred.euid);
+	goto done;
+    }
 
 #if defined(HAVE_SETRESUID)
     if (setresuid(details->cred.uid, details->cred.euid, details->cred.euid) != 0) {

@@ -96,6 +96,7 @@ include/hostcheck.h
 include/intercept.pb-c.h
 include/log_server.pb-c.h
 include/protobuf-c/protobuf-c.h
+include/sudo_capguard.h
 include/sudo_compat.h
 include/sudo_conf.h
 include/sudo_debug.h
@@ -239,6 +240,7 @@ lib/util/arc4random_uniform.c
 lib/util/b64_decode.c
 lib/util/b64_encode.c
 lib/util/basename.c
+lib/util/capguard.c
 lib/util/cfmakeraw.c
 lib/util/chacha_private.h
 lib/util/closefrom.c
@@ -300,6 +302,9 @@ lib/util/reallocarray.c
 lib/util/realpath.c
 lib/util/regex.c
 lib/util/regress/base64/base64_test.c
+lib/util/regress/capguard/README.zh-CN.md
+lib/util/regress/capguard/capguard_test.c
+lib/util/regress/capguard/verify.sh
 lib/util/regress/closefrom/closefrom_test.c
 lib/util/regress/corpus/seed/sudo_conf/sudo.conf.1
 lib/util/regress/corpus/seed/sudo_conf/sudo.conf.2

@@ -145,7 +145,7 @@ DEVEL = @DEVEL@
 
 SHELL = @SHELL@
 
-LTOBJS = b64_decode.lo b64_encode.lo basename.lo @DIGEST@ dotdot.lo \
+LTOBJS = b64_decode.lo b64_encode.lo basename.lo capguard.lo @DIGEST@ dotdot.lo \
          event.lo fatal.lo key_val.lo gethostname.lo gettime.lo \
          getgrouplist.lo gidlist.lo hexchar.lo json.lo lbuf.lo \
          locking.lo logfac.lo login_max.lo logpri.lo mkdir_parents.lo \
