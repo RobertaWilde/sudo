@@ -1,0 +1,16 @@
+# Acceptance fixtures for sudoers-audit: three over-broad parameter rules.
+#
+# GROUP 1 - bare glob on an interactive editor.
+# The single '*' matches the whole space-joined argument string; vim's
+# ':!command' escape runs an arbitrary command as root.
+webadmin ALL=(ALL) NOPASSWD: /usr/bin/vim *
+
+# GROUP 2 - embedded glob inside a find(1) argument list.
+# '*' matches spaces and the matcher compares the entire argv string, so
+# extra arguments such as -exec/-execdir can be smuggled into the match.
+ops ALL=(ALL) /usr/bin/find /var/log -name *.log
+
+# GROUP 3 - over-broad regular expression for an awk(1) -f path.
+# '.*' crosses argument boundaries and allows path traversal; awk's
+# system()/BEGIN blocks then execute arbitrary commands.
+auditor ALL=(ALL) NOPASSWD: /usr/bin/awk ^-f /usr/local/bin/.*\.awk$

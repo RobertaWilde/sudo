@@ -64,6 +64,7 @@
 #include <sudoers_version.h>
 #include <sudo_conf.h>
 #include <gram.h>
+#include "pattern_audit.h"
 
 struct sudoersfile {
     TAILQ_ENTRY(sudoersfile) entries;
@@ -108,10 +109,12 @@ sudo_noreturn static void usage(void);
 static const char *path_sudoers = _PATH_SUDOERS;
 static struct sudoersfile_list sudoerslist = TAILQ_HEAD_INITIALIZER(sudoerslist);
 static bool checkonly;
+static bool audit_mode;
 static bool edit_includes = true;
 static unsigned int errors;
-static const char short_opts[] =  "cf:hIOPqsVx:";
+static const char short_opts[] =  "Acf:hIOPqsVx:";
 static struct option long_opts[] = {
+    { "audit",		no_argument,		NULL,	'A' },
     { "check",		no_argument,		NULL,	'c' },
     { "export",		required_argument,	NULL,	'x' },
     { "file",		required_argument,	NULL,	'f' },
@@ -177,6 +180,9 @@ main(int argc, char *argv[])
     fflag = use_owner = use_perms = false;
     while ((ch = getopt_long(argc, argv, short_opts, long_opts, NULL)) != -1) {
 	switch (ch) {
+	    case 'A':
+		audit_mode = true;
+		break;
 	    case 'V':
 		(void) printf(_("%s version %s\n"), getprogname(),
 		    PACKAGE_VERSION);
@@ -278,6 +284,23 @@ main(int argc, char *argv[])
     if (checkonly) {
 	exitcode = check_syntax(&ctx, path_sudoers, use_owner, use_perms)
 	    ? 0 : 1;
+	goto done;
+    }
+
+    if (audit_mode) {
+	/*
+	 * Parse the policy and run the argument-pattern strictness audit
+	 * (wildcard/regex privilege-escalation analysis).  The report is
+	 * informational; exit status 1 if a danger-level rule was found
+	 * or the file failed to parse.
+	 */
+	bool ok = check_syntax(&ctx, path_sudoers, use_owner, use_perms);
+	int sev = pattern_audit_tree_fprint(stdout, &parsed_policy,
+	    ctx.parser_conf.verbose != 0);
+	if (!ok || sev < 0)
+	    exitcode = 1;
+	else if (sev >= PATTERN_AUDIT_DANGER)
+	    exitcode = 1;
 	goto done;
     }
 
@@ -1428,7 +1451,7 @@ quit(int signo)
     _exit(signo);
 }
 
-#define VISUDO_USAGE	"usage: %s [-chqsV] [[-f] sudoers ]\n"
+#define VISUDO_USAGE	"usage: %s [-AchqsV] [[-f] sudoers ]\n"
 
 sudo_noreturn static void
 usage(void)
@@ -1443,6 +1466,7 @@ help(void)
     (void) printf(_("%s - safely edit the sudoers file\n\n"), getprogname());
     (void) printf(VISUDO_USAGE, getprogname());
     (void) puts(_("\nOptions:\n"
+	"  -A, --audit              audit argument pattern strictness (wildcard/regex risks)\n"
 	"  -c, --check              check-only mode\n"
 	"  -f, --file=sudoers       specify sudoers file location\n"
 	"  -h, --help               display help message and exit\n"

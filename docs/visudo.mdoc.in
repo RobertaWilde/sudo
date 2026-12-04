@@ -28,7 +28,7 @@
 .Nd edit the sudoers file
 .Sh SYNOPSIS
 .Nm visudo
-.Op Fl chIOPqsV
+.Op Fl AchIOPqsV
 .Op Bo Fl f Bc Ar sudoers
 .Sh DESCRIPTION
 .Nm
@@ -169,6 +169,21 @@ configure option.
 .Pp
 The options are as follows:
 .Bl -tag -width Ds
+.It Fl A , -audit
+Parse the
+.Em sudoers
+file and run the argument-pattern strictness analysis, reporting
+wildcard and regular-expression patterns that are broad enough to
+permit privilege escalation, along with a tightened replacement pattern.
+This is read-only and does not change the normal edit or
+.Fl c
+check behavior.
+.Nm
+exits with a value of 1 if a danger-level rule is found or the file
+cannot be parsed, otherwise 0.
+The standalone
+.Nm sudoers-audit
+utility provides JSON output and a configurable failure threshold.
 .It Fl c , -check
 Enable
 .Em check-only

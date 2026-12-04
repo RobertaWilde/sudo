@@ -1,0 +1,24 @@
+# Safe sudoers parameter rules for the pattern audit zero-false-positive
+# acceptance check.  Every rule below uses an exact literal argument list,
+# the "" no-arguments idiom, a bounded character class or a tightly anchored
+# regular expression with constrained character classes (no '.*' and no
+# bare '*' spanning arguments).
+
+# Exact literal arguments: the full space-joined argv must match verbatim.
+ops ALL=(ALL) /usr/bin/systemctl restart nginx
+ops ALL=(ALL) /usr/bin/systemctl reload nginx
+ops ALL=(ALL) /usr/bin/ls -l /var/log
+ops ALL=(ALL) /usr/bin/grep -r ERROR /var/log/app
+ops ALL=(ALL) /usr/bin/find /var/log -maxdepth 1 -type f -name app.log
+
+# The "" idiom means the command may only be invoked with no arguments.
+ops ALL=(ALL) /usr/bin/htop ""
+
+# Tightly anchored regexes: every variable slot is a constrained class that
+# excludes spaces, so extra argv elements cannot be absorbed.
+ops ALL=(ALL) /usr/bin/tar ^-xzf /var/backups/[A-Za-z0-9_.-]+\.tgz$
+webadmin ALL=(ALL) /usr/bin/vim ^/srv/www/[A-Za-z0-9_./-]+\.(conf|ini|txt|md)$
+ops ALL=(ALL) /usr/bin/rsync ^-az /var/data/[A-Za-z0-9_.-]+/ backup@[A-Za-z0-9.-]+:/srv/[A-Za-z0-9_.-]+/$
+
+# Fixed-width single-character wildcard / class: matched length is bounded.
+ops ALL=(ALL) /usr/bin/ls /var/log/app[0-9].log

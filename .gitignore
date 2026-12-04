@@ -80,6 +80,7 @@ logsrvd/logsrvd_conf_test
 
 plugins/sudoers/cvtsudoers
 plugins/sudoers/sudoers
+plugins/sudoers/sudoers-audit
 plugins/sudoers/sudoreplay
 plugins/sudoers/testsudoers
 plugins/sudoers/tsdump

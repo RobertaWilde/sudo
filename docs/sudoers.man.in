@@ -2467,6 +2467,137 @@ expression to match the command arguments.
 See
 \fIRegular expressions in command names\fR
 below for more information.
+.SS "Pattern strictness audit"
+Because the command vector is concatenated with spaces and matched as a
+single string, a broad argument pattern can admit far more than the
+administrator intended.
+A bare
+\(oq*\(cq
+matches the entire argument string, including spaces, so a rule such as
+.nf
+.sp
+.RS 4n
+webadmin ALL=(ALL) NOPASSWD: /usr/bin/vim *
+.RE
+.fi
+.PP
+allows vim(1) to escape to a shell with
+\(oq:!command\(cq.
+Likewise, an embedded wildcard such as
+.nf
+.sp
+.RS 4n
+ops ALL=(ALL) /usr/bin/find /var/log -name *.log
+.RE
+.fi
+.PP
+can absorb extra arguments inside the
+\(oq*\(cq
+span, smuggling
+\fB\-exec\fR
+or
+\fB\-execdir\fR
+to find(1).
+A regular expression containing
+\(oq.*\(cq
+is equivalent to no argument restriction at all; for example
+.nf
+.sp
+.RS 4n
+auditor ALL=(ALL) /usr/bin/awk ^\-f /usr/local/bin/.*\e.awk$
+.RE
+.fi
+.PP
+lets awk(1) reach
+system()
+and permits path traversal through the unconstrained
+\(oq.*\(cq
+span.
+.PP
+The
+\fBsudoers\-audit\fR
+utility analyzes the argument patterns in one or more
+\fIsudoers\fR
+files (or a single
+\fB\-\-command\fR/\fB\-\-args\fR
+pair) and reports the strictness of each pattern together with stable
+risk codes, an explanation of the privilege\-escalation path and a
+tightened replacement pattern.
+It is read\-only and does not change how
+\fBsudoers\fR
+parses or matches rules; existing
+\fIsudoers\fR
+files remain fully compatible.
+For example:
+.nf
+.sp
+.RS 4n
+$ sudoers\-audit /etc/sudoers.d/operators
+$ sudoers\-audit \-\-json /etc/sudoers
+$ sudoers\-audit \-\-command /usr/bin/find \-\-args \(aq/var/log \-name *.log\(aq
+.RE
+.fi
+.PP
+The same report is available from
+\fBvisudo\fR
+with the
+\fB\-A\fR
+(
+\fB\-\-audit\fR)
+option;
+\fBvisudo \-c\fR
+behavior is unchanged when the option is not given.
+The analyzer classifies fully literal argument lists, the
+\(oq\(dq\(cq
+no\-arguments idiom and anchored regular expressions built from
+constrained character classes as safe; patterns using a bare
+\(oq*\(cq,
+a standalone wildcard argument, an embedded
+\(oq*\(cq
+for commands with known command\-execution capabilities, or a broad
+\(oq.*\(cq
+regular expression are reported as warnings or dangers.
+Where a variable file name is required, the recommended tightening is
+an anchored regular expression whose slots exclude whitespace, for
+example replacing
+.nf
+.sp
+.RS 4n
+/usr/bin/find /var/log -name *.log
+.RE
+.fi
+with
+.nf
+.sp
+.RS 4n
+/usr/bin/find ^/var/log -name [^ ]+\e.log$
+.RE
+.fi
+and replacing
+.nf
+.sp
+.RS 4n
+/usr/bin/awk ^\-f /usr/local/bin/.*\e.awk$
+.RE
+.fi
+with
+.nf
+.sp
+.RS 4n
+/usr/bin/awk ^\-f /usr/local/bin/[A\-Za\-z0\-9_\-]+\e.awk$
+.RE
+.fi
+For interactive editors and pagers, prefer
+\fBsudoedit\fR
+or the
+\fBNOEXEC\fR
+tag in addition to restricting the argument pattern.
+The
+\fBcheck_pattern_audit\fR
+regression test and
+\fIregress/pattern_audit/verify.sh\fR
+encode the acceptance contract (three risky rule groups detected with
+tightened rewrites, and a safe rule set with zero warnings).
 .SS "Including other files from within sudoers"
 It is possible to include other
 \fIsudoers\fR

@@ -30,7 +30,7 @@
 .SH "SYNOPSIS"
 .HP 7n
 \fBvisudo\fR
-[\fB\-chIOPqsV\fR]
+[\fB\-AchIOPqsV\fR]
 [[\fB\-f\fR]\ \fIsudoers\fR]
 .SH "DESCRIPTION"
 \fBvisudo\fR
@@ -170,6 +170,25 @@ which can be set at compile time via the
 configure option.
 .PP
 The options are as follows:
+.TP 8n
+\fB\-A\fR, \fB\--audit\fR
+Parse the
+\fIsudoers\fR
+file and run the argument-pattern strictness analysis, reporting
+wildcard and regular-expression patterns that are broad enough to
+permit privilege escalation, together with a tightened replacement
+pattern.
+This is a read-only audit; the normal edit and
+\fB\-c\fR
+check behavior is unchanged when
+\fB\-A\fR
+is not used.
+\fBvisudo\fR
+exits with a value of 1 if a danger-level rule is found or the file
+cannot be parsed, otherwise 0.
+The standalone
+\fBsudoers\-audit\fR
+utility provides JSON output and a configurable failure threshold.
 .TP 8n
 \fB\-c\fR, \fB\--check\fR
 Enable
